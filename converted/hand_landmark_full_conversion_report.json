@@ -1,0 +1,39 @@
+{
+  "tflite": "hand_landmark_full.tflite",
+  "converter": "tf2onnx",
+  "opset": 13,
+  "torch": "2.15.0+cpu",
+  "n_check": 200,
+  "tol": 0.001,
+  "outputs": {
+    "lm": {
+      "max_abs_diff": 0.00057220458984375,
+      "max_abs_ref": 205.5174102783203,
+      "rel": 2.7842146758702657e-06,
+      "pass": true
+    },
+    "presence": {
+      "max_abs_diff": 2.6226043701171875e-06,
+      "max_abs_ref": 0.9956161379814148,
+      "rel": 2.6341521295892694e-06,
+      "pass": true
+    },
+    "handed": {
+      "max_abs_diff": 7.867813110351562e-06,
+      "max_abs_ref": 0.9970302581787109,
+      "rel": 7.8912480797963e-06,
+      "pass": true
+    },
+    "world": {
+      "max_abs_diff": 6.118789315223694e-07,
+      "max_abs_ref": 0.09821109473705292,
+      "rel": 6.230242450311682e-06,
+      "pass": true
+    }
+  },
+  "mnae_pct": {
+    "tflite": 48.00482947979179,
+    "converted": 48.004825412365875
+  },
+  "passed": true
+}
