@@ -8,7 +8,7 @@ Usage:
     python export_for_tflm.py model.tflite
         -> report only (op support, tensor types, size)
 
-    python export_for_tflm.py model.tflite model_data.cc
+    python export_for_tflm.modpy model.tflite model_data.cc
         -> report, then write a single self-contained C++ file
 
     If the second argument is a directory (or ends in / or \\), the file
