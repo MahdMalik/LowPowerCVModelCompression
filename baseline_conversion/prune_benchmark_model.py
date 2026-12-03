@@ -15,7 +15,9 @@ Coordinate order:
 
 The script:
 1. Finds the original Identity output.
-2. Adds a GATHER operation to select X and Y.
+2. Slices the FULLY_CONNECTED that produces it (weights, bias, and any
+   per-output constants between it and the output) to keep only the X/Y
+   rows, so the FC itself computes just the 42 X/Y values.
 3. Makes the resulting 42-value tensor the public Identity output.
 4. Prunes operators that do not contribute to that output.
 5. Folds constant FP16 -> FP32 DEQUANTIZE operations.
@@ -49,7 +51,6 @@ from tensorflow.lite.python import schema_py_generated as schema
 # ---------------------------------------------------------------------
 
 DEQUANTIZE = 6
-GATHER = 36
 
 FLOAT32 = 0
 FLOAT16 = 1
@@ -314,236 +315,304 @@ def select_output(model, requested_name):
 
 
 # ---------------------------------------------------------------------
-# Add XY GATHER output
+# Slice the landmark FULLY_CONNECTED down to X/Y outputs
 # ---------------------------------------------------------------------
 
-def add_xy_output(model, source_idx):
-    sg = subgraphs(model)[0]
+# Elementwise ops that may sit between the FC and the output. Binary ops
+# must have exactly one constant operand (scalar or one value per output).
+UNARY_ELEMENTWISE = {
+    schema.BuiltinOperator.LOGISTIC,
+    schema.BuiltinOperator.RELU,
+    schema.BuiltinOperator.RELU6,
+    schema.BuiltinOperator.RELU_N1_TO_1,
+    schema.BuiltinOperator.TANH,
+}
+
+BINARY_ELEMENTWISE = {
+    schema.BuiltinOperator.ADD,
+    schema.BuiltinOperator.SUB,
+    schema.BuiltinOperator.MUL,
+    schema.BuiltinOperator.DIV,
+    schema.BuiltinOperator.MAXIMUM,
+    schema.BuiltinOperator.MINIMUM,
+}
+
+# Output indices to keep: x0, y0, x1, y1, ..., x20, y20.
+XY_INDICES = np.array(
+    [3 * landmark + coordinate for landmark in range(21) for coordinate in (0, 1)],
+    dtype=np.int64,
+)
+
+
+def shrink_shape(shape):
+    """Map a 63-value shape to its 42-value X/Y equivalent."""
+    shape = [int(d) for d in shape]
+
+    if len(shape) >= 2 and shape[-1] == 3 and shape[-2] == 21:
+        return shape[:-1] + [2]
+
+    if 63 in shape:
+        i = shape.index(63)
+        return shape[:i] + [42] + shape[i + 1:]
+
+    if -1 in shape:
+        return shape
+
+    raise ValueError(f"Cannot map shape {shape} to X/Y-only values.")
+
+
+def producer_map(sg):
+    result = {}
+
+    for op_i, op in enumerate(operators(sg)):
+        for out_idx in as_list(op_outputs(op)):
+            if int(out_idx) >= 0:
+                result[int(out_idx)] = op_i
+
+    return result
+
+
+def read_float_constant(model, sg, tensor_idx, producers):
+    """
+    Return a constant tensor's values as FP32, or None if it is not a
+    float constant. Follows one FP16 -> FP32 DEQUANTIZE hop.
+    """
     ts = tensors(sg)
 
-    source = ts[source_idx]
-    source_shape = tensor_shape_list(source)
+    if tensor_idx in producers:
+        op = operators(sg)[producers[tensor_idx]]
 
-    source_count = int(
-        np.prod(source_shape, dtype=np.int64)
-    )
+        if builtin_code(model, op) != DEQUANTIZE:
+            return None
+
+        src = int(as_list(op_inputs(op))[0])
+
+        if int(tensor_type(ts[src])) != FLOAT16 or src in producers:
+            return None
+
+        t_src = ts[src]
+    else:
+        t_src = ts[tensor_idx]
+
+    raw = bytes(as_list(buffer_data(buffers(model)[int(tensor_buffer(t_src))])))
+
+    if not raw:
+        return None
+
+    dtype = {FLOAT32: "<f4", FLOAT16: "<f2"}.get(int(tensor_type(t_src)))
+
+    if dtype is None:
+        return None
+
+    shape = tensor_shape_list(t_src)
+
+    return np.frombuffer(raw, dtype=dtype).astype(np.float32).reshape(shape)
+
+
+def add_constant(model, sg, values, tensor_type_code, name):
+    """Append a new constant tensor (with its own buffer); return its index."""
+    buf = schema.BufferT()
+    set_buffer_data(buf, list(values.tobytes()))
+    buffers(model).append(buf)
+
+    t = schema.TensorT()
+    set_tensor_shape(t, list(values.shape))
+    set_tensor_type(t, tensor_type_code)
+    set_tensor_buffer(t, len(buffers(model)) - 1)
+    set_tensor_name(t, name.encode("utf-8"))
+    tensors(sg).append(t)
+
+    return len(tensors(sg)) - 1
+
+
+def set_tensor_shape_xy(t):
+    """Shrink a tensor's shape (and shape signature) to X/Y-only."""
+    set_tensor_shape(t, shrink_shape(tensor_shape_list(t)))
+
+    try:
+        signature = as_list(get_field(t, "ShapeSignature", "shape_signature"))
+    except AttributeError:
+        return
+
+    if signature:
+        set_field(t, "ShapeSignature", "shape_signature", shrink_shape(signature))
+
+
+def slice_xy_output(model, source_idx):
+    """
+    Slice the FULLY_CONNECTED that produces the 63-value landmark output so
+    it computes only the 42 X/Y values, instead of computing all 63 and
+    gathering afterwards.
+
+    The FC may reach the output directly or through RESHAPE and elementwise
+    ops; per-output constants on that path are sliced the same way.
+    Weights and bias are written as new FP32 constants, so the originals
+    stay intact for any other consumer.
+    """
+    sg = subgraphs(model)[0]
+    ts = tensors(sg)
+    ops = operators(sg)
+    producers = producer_map(sg)
+
+    source_count = int(np.prod(tensor_shape_list(ts[source_idx]), dtype=np.int64))
 
     if source_count != 63:
-        raise ValueError(
-            f"Expected 63 source values, got {source_count}. "
-            f"Source shape: {source_shape}"
-        )
-
-    # For [1, 63], gather 42 flattened coordinates.
-    if len(source_shape) == 2 and source_shape == [1, 63]:
-
-        gather_axis = 1
-
-        xy_indices = [
-            3 * landmark + coordinate
-            for landmark in range(21)
-            for coordinate in (0, 1)
-        ]
-
-        output_shape = [1, 42]
-
-    # For [63], gather 42 flattened coordinates.
-    elif len(source_shape) == 1 and source_shape == [63]:
-
-        gather_axis = 0
-
-        xy_indices = [
-            3 * landmark + coordinate
-            for landmark in range(21)
-            for coordinate in (0, 1)
-        ]
-
-        output_shape = [42]
-
-    # For [1, 21, 3], gather X/Y along the final dimension.
-    elif len(source_shape) == 3 and source_shape == [1, 21, 3]:
-
-        gather_axis = 2
-
-        xy_indices = [0, 1]
-
-        output_shape = [1, 21, 2]
-
-    else:
-        raise ValueError(
-            "Unsupported Identity shape. Expected [1, 63], [63], "
-            f"or [1, 21, 3], got {source_shape}."
-        )
+        raise ValueError(f"Expected 63 source values, got {source_count}.")
 
     # -------------------------------------------------------------
-    # Create constant index tensor
+    # Walk back from the output to the FULLY_CONNECTED
     # -------------------------------------------------------------
 
-    index_buffer = schema.BufferT()
+    chain = []  # ops between the FC and the output, output-first
+    current = source_idx
 
-    index_bytes = np.asarray(
-        xy_indices,
-        dtype="<i4"
-    ).tobytes()
+    while True:
+        if current not in producers:
+            raise ValueError(f"Tensor {current} has no producer; no FC found.")
 
-    set_buffer_data(index_buffer, list(index_bytes))
+        op_i = producers[current]
+        op = ops[op_i]
+        code = builtin_code(model, op)
+        inputs = [int(x) for x in as_list(op_inputs(op))]
 
-    buffers(model).append(index_buffer)
-
-    index_buffer_idx = len(buffers(model)) - 1
-
-    index_tensor = schema.TensorT()
-
-    set_tensor_shape(index_tensor, [len(xy_indices)])
-    set_tensor_type(index_tensor, INT32)
-    set_tensor_buffer(index_tensor, index_buffer_idx)
-    set_tensor_name(index_tensor, b"Identity_xy_indices")
-
-    tensors(sg).append(index_tensor)
-
-    index_tensor_idx = len(tensors(sg)) - 1
-
-    # -------------------------------------------------------------
-    # Create new public output tensor
-    # -------------------------------------------------------------
-
-    output_tensor = schema.TensorT()
-
-    set_tensor_shape(output_tensor, output_shape)
-    set_tensor_type(output_tensor, tensor_type(source))
-    set_tensor_buffer(output_tensor, 0)
-    set_tensor_name(output_tensor, b"Identity")
-
-    tensors(sg).append(output_tensor)
-
-    output_tensor_idx = len(tensors(sg)) - 1
-
-    # Rename original output tensor so the new output owns Identity.
-    set_tensor_name(source, b"Identity_internal")
-
-    # -------------------------------------------------------------
-    # Find or create GATHER opcode
-    # -------------------------------------------------------------
-
-    gather_opcode_index = None
-
-    for i, opcode in enumerate(operator_codes(model)):
-        if int(opcode_builtin_code(opcode)) == GATHER:
-            gather_opcode_index = i
+        if code == schema.BuiltinOperator.FULLY_CONNECTED:
+            fc_i = op_i
             break
 
-    if gather_opcode_index is None:
+        if code == schema.BuiltinOperator.RESHAPE or code in UNARY_ELEMENTWISE:
+            chain.append((op_i, inputs[0], None))
+            current = inputs[0]
+            continue
 
-        opcode = schema.OperatorCodeT()
+        if code in BINARY_ELEMENTWISE:
+            consts = [
+                i for i in inputs
+                if read_float_constant(model, sg, i, producers) is not None
+            ]
+            dynamic = [i for i in inputs if i not in consts]
 
-        set_field(
-            opcode,
-            "BuiltinCode",
-            "builtin_code",
-            GATHER
+            if len(consts) != 1 or len(dynamic) != 1:
+                raise ValueError(
+                    f"op#{op_i} (builtin {code}) needs exactly one constant "
+                    "operand to be sliced."
+                )
+
+            chain.append((op_i, dynamic[0], consts[0]))
+            current = dynamic[0]
+            continue
+
+        raise ValueError(
+            f"op#{op_i} (builtin {code}) between the output and the FC is "
+            "not a RESHAPE or supported elementwise op."
         )
 
-        set_field(
-            opcode,
-            "DeprecatedBuiltinCode",
-            "deprecated_builtin_code",
-            GATHER
+    # -------------------------------------------------------------
+    # Slice FC weights and bias
+    # -------------------------------------------------------------
+
+    fc = ops[fc_i]
+    fc_inputs = [int(x) for x in as_list(op_inputs(fc))]
+    fc_out = int(as_list(op_outputs(fc))[0])
+    fc_options = get_field(fc, "BuiltinOptions", "builtin_options")
+
+    if fc_options is not None and int(get_field(
+        fc_options, "WeightsFormat", "weights_format"
+    )) != 0:
+        raise ValueError("FC uses a non-default weights format.")
+
+    weights = read_float_constant(model, sg, fc_inputs[1], producers)
+
+    if weights is None or weights.ndim != 2 or weights.shape[0] != 63:
+        raise ValueError(
+            "FC weights are not a float constant of shape [63, N]."
         )
 
-        set_field(
-            opcode,
-            "Version",
-            "version",
-            1
+    weight_name = decode_name(tensor_name(ts[fc_inputs[1]]))
+    fc_inputs[1] = add_constant(
+        model, sg, np.ascontiguousarray(weights[XY_INDICES]),
+        FLOAT32, weight_name + "_xy",
+    )
+
+    has_bias = len(fc_inputs) > 2 and fc_inputs[2] >= 0
+
+    if has_bias:
+        bias = read_float_constant(model, sg, fc_inputs[2], producers)
+
+        if bias is None or bias.size != 63:
+            raise ValueError("FC bias is not a float constant of 63 values.")
+
+        bias_name = decode_name(tensor_name(ts[fc_inputs[2]]))
+        fc_inputs[2] = add_constant(
+            model, sg, np.ascontiguousarray(bias.reshape(-1)[XY_INDICES]),
+            FLOAT32, bias_name + "_xy",
         )
 
-        operator_codes(model).append(opcode)
-
-        gather_opcode_index = len(operator_codes(model)) - 1
-
-    # -------------------------------------------------------------
-    # Create GATHER options
-    # -------------------------------------------------------------
-
-    gather_options = schema.GatherOptionsT()
-
-    set_field(
-        gather_options,
-        "Axis",
-        "axis",
-        gather_axis
-    )
-
-    set_field(
-        gather_options,
-        "BatchDims",
-        "batch_dims",
-        0
-    )
+    set_field(fc, "Inputs", "inputs", fc_inputs)
+    set_tensor_shape_xy(ts[fc_out])
 
     # -------------------------------------------------------------
-    # Create GATHER operator
+    # Slice per-output constants on the path to the output
     # -------------------------------------------------------------
 
-    gather_op = schema.OperatorT()
+    for op_i, _, const_idx in reversed(chain):
+        op = ops[op_i]
+        code = builtin_code(model, op)
+        inputs = [int(x) for x in as_list(op_inputs(op))]
 
-    set_field(
-        gather_op,
-        "OpcodeIndex",
-        "opcode_index",
-        gather_opcode_index
-    )
+        if code == schema.BuiltinOperator.RESHAPE:
+            options = get_field(op, "BuiltinOptions", "builtin_options")
 
-    set_field(
-        gather_op,
-        "Inputs",
-        "inputs",
-        [
-            int(source_idx),
-            int(index_tensor_idx)
-        ]
-    )
+            if options is not None:
+                new_shape = as_list(get_field(options, "NewShape", "new_shape"))
+                if new_shape:
+                    set_field(options, "NewShape", "new_shape", shrink_shape(new_shape))
 
-    set_field(
-        gather_op,
-        "Outputs",
-        "outputs",
-        [int(output_tensor_idx)]
-    )
+            if len(inputs) > 1 and inputs[1] >= 0:
+                shape_t = ts[inputs[1]]
+                raw = bytes(as_list(buffer_data(buffers(model)[int(tensor_buffer(shape_t))])))
+                old_shape = np.frombuffer(raw, dtype="<i4").tolist()
+                inputs[1] = add_constant(
+                    model, sg, np.asarray(shrink_shape(old_shape), dtype="<i4"),
+                    INT32, decode_name(tensor_name(shape_t)) + "_xy",
+                )
 
-    set_field(
-        gather_op,
-        "BuiltinOptionsType",
-        "builtin_options_type",
-        schema.BuiltinOptions.GatherOptions
-    )
+        elif const_idx is not None:
+            values = read_float_constant(model, sg, const_idx, producers)
 
-    set_field(
-        gather_op,
-        "BuiltinOptions",
-        "builtin_options",
-        gather_options
-    )
+            if values.size == 63:
+                sliced = values.reshape(-1)[XY_INDICES].reshape(
+                    shrink_shape(values.shape)
+                )
+                new_idx = add_constant(
+                    model, sg, np.ascontiguousarray(sliced), FLOAT32,
+                    decode_name(tensor_name(ts[const_idx])) + "_xy",
+                )
+                inputs = [new_idx if i == const_idx else i for i in inputs]
 
-    operators(sg).append(gather_op)
+            elif values.size != 1:
+                raise ValueError(
+                    f"op#{op_i}: constant with {values.size} values cannot "
+                    "be sliced per output."
+                )
 
-    # Replace public subgraph outputs.
-    set_field(
-        sg,
-        "Outputs",
-        "outputs",
-        [output_tensor_idx]
-    )
+        set_field(op, "Inputs", "inputs", inputs)
 
-    print("\nAdded GATHER output:")
-    print(f"  Source tensor index: {source_idx}")
-    print(f"  Index tensor index: {index_tensor_idx}")
-    print(f"  Output tensor index: {output_tensor_idx}")
-    print(f"  Gather axis: {gather_axis}")
-    print(f"  Output shape: {output_shape}")
-    print(f"  Selected indices: {xy_indices}")
+        for out_idx in as_list(op_outputs(op)):
+            set_tensor_shape_xy(ts[int(out_idx)])
 
-    return output_tensor_idx
+    # The sliced tensor is now the only public output.
+    set_tensor_name(ts[source_idx], b"Identity")
+    set_field(sg, "Outputs", "outputs", [source_idx])
+
+    print("\nSliced landmark FULLY_CONNECTED to X/Y outputs:")
+    print(f"  FC operator: op#{fc_i}")
+    print(f"  Ops between FC and output: {len(chain)}")
+    print(f"  Weights: {list(weights.shape)} -> [42, {weights.shape[1]}]")
+    print(f"  Bias: {'63 -> 42' if has_bias else 'none'}")
+    print(f"  Output shape: {tensor_shape_list(ts[source_idx])}")
+    print(f"  Kept output rows: {XY_INDICES.tolist()}")
+
+    return source_idx
 
 
 # ---------------------------------------------------------------------
@@ -1114,11 +1183,11 @@ def main():
     )
 
     # -------------------------------------------------------------
-    # Add X/Y GATHER output
+    # Slice the landmark FC down to X/Y outputs
     # -------------------------------------------------------------
 
     try:
-        xy_output_idx = add_xy_output(
+        xy_output_idx = slice_xy_output(
             model,
             source_idx
         )
