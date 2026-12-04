@@ -28,12 +28,12 @@ What it does
        best step, before/after validation MNAE).
 
 Early stopping
-    Validation MNAE (mean over images, the reported metric) is measured
-    every eval_every_steps (default: a quarter epoch). A result counts as an
-    improvement only if it beats the best by more than min_delta percentage
-    points. Training stops after `patience` evaluations in a row without an
-    improvement, or at max_epochs. The best evaluation's weights are kept,
-    not the last ones.
+    Validation MNAE (mean over images, the reported metric) is measured at
+    the end of every epoch (or every eval_every_steps, if set). A result
+    counts as an improvement only if it beats the best so far by more than
+    min_delta percentage points. Training stops after `patience` (default 3)
+    evaluations in a row without an improvement, or at max_epochs. The best
+    epoch's weights are kept, not the last ones.
 
 Loss
     Per image: mean |pred - label| over the 21 x/y points, divided by
@@ -83,8 +83,8 @@ DEFAULTS = {
     "batch_size": 64,
     "max_epochs": 10,
     "warmup_fraction": 0.05,
-    "eval_every_steps": None,       # None = a quarter epoch
-    "patience": 8,
+    "eval_every_steps": None,       # None = once per epoch
+    "patience": 3,                  # evaluations (= epochs) without improvement
     "min_delta": 0.05,              # percentage points of MNAE
     "palm_floor_fraction": 0.1,
     "augment": {"brightness": 0.15, "contrast": 0.15, "hflip": False},
@@ -332,7 +332,7 @@ def main():
     steps_per_epoch = math.ceil(len(train_x) / cfg["batch_size"])
     total_steps = steps_per_epoch * cfg["max_epochs"]
     warmup = max(1, int(total_steps * cfg["warmup_fraction"]))
-    eval_every = cfg["eval_every_steps"] or max(1, steps_per_epoch // 4)
+    eval_every = cfg["eval_every_steps"] or steps_per_epoch
 
     def lr_factor(step):
         if step < warmup:

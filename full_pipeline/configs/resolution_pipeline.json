@@ -14,7 +14,7 @@
     "batch_size": 64,
     "warmup_fraction": 0.05,
     "eval_every_steps": null,
-    "patience": 8,
+    "patience": 3,
     "min_delta": 0.05,
     "palm_floor_fraction": 0.1,
     "augment": {"brightness": 0.15, "contrast": 0.15, "hflip": false},
