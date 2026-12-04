@@ -408,7 +408,7 @@ def main():
             scaler.update()
             sched.step()
             step += 1
-            running.append(float(loss))
+            running.append(loss.detach())
 
             if step % eval_every == 0 or step == total_steps:
                 val = evaluate(net, val_x_t, val_y_t)
@@ -425,7 +425,8 @@ def main():
                 state["step"] = step
                 state["evals"].append({
                     "step": step, "epoch": step / steps_per_epoch,
-                    "train_loss": float(np.mean(running)), "val": val,
+                    "train_loss": float(torch.stack(running).mean()),
+                    "val": val,
                     "lr": opt.param_groups[0]["lr"]})
                 running = []
 

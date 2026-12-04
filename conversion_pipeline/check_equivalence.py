@@ -347,6 +347,7 @@ TORCH_KINDS = {
     "slice": "slice", "narrow": "slice",
     "sigmoid": "sigmoid", "relu": "relu", "relu_": "relu",
     "hardtanh": "relu6", "hardtanh_": "relu6", "clamp": "relu6",
+    "relu6": "relu6", "relu6_": "relu6",
     "clip": "relu6", "tanh": "tanh", "hardswish": "hardswish",
     "prelu": "prelu", "gather": "gather", "index_select": "gather",
     "_to_copy": "cast", "to": "cast", "bmm": "batch_matmul",
