@@ -151,6 +151,13 @@ def main():
         for split in SPLITS.values():
             ensure_dataset(datasets_root, zip_dir, split, s)
 
+        # change_resolution.py also scores the SOURCE model, at its own
+        # resolution (e.g. 224 for the base model), so fetch that
+        # validation set too.
+        src_size = ce.load_model(source).input_hw[0]
+        if src_size != s:
+            ensure_dataset(datasets_root, zip_dir, SPLITS["val"], src_size)
+
         code = run_logged(
             [sys.executable, HERE / "change_resolution.py", source, s,
              "--output", resized, "--overwrite", "--validation-root",
