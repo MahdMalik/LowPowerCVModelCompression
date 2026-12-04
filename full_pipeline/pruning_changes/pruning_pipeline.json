@@ -1,0 +1,40 @@
+{
+  "resolution": 96,
+  "base_model": "/content/drive/MyDrive/low_power_cv_runs/resolution/{S}x{S}/benchmark_model_{S}x{S}_ft.tflite",
+  "datasets_root": "/content/datasets",
+  "zip_dir": "/content/drive/MyDrive/low_power_cv_datasets",
+  "output_drive_dir": "/content/drive/MyDrive/low_power_cv_runs/pruning",
+  "run_dir": "runs/pruning",
+
+  "pruning": {
+    "removals": [0.685, 0.3425],
+    "epsilon": 2.0,
+    "round_to": 8,
+    "min_channels": 8,
+    "max_removal": 1.0,
+    "tolerance": 0.005,
+    "sensitivity_images": null,
+    "eval_batch": 64
+  },
+
+  "fine_tune": {
+    "train_subset": "random",
+    "seed": 0,
+    "weight_decay": 1e-4,
+    "batch_size": 64,
+    "warmup_fraction": 0.05,
+    "eval_every_steps": null,
+    "patience": 3,
+    "min_delta": 0.05,
+    "palm_floor_fraction": 0.1,
+    "augment": {"brightness": 0.15, "contrast": 0.15, "hflip": false},
+    "amp": false,
+    "load_workers": 8
+  },
+
+  "stages": [
+    {"keep": 0.75,   "tag": "75", "train_count": 10000, "lr": 1e-4, "max_epochs": 15},
+    {"keep": 0.50,   "tag": "50", "train_count": 20000, "lr": 2e-4, "max_epochs": 12},
+    {"keep": 0.3149, "tag": "31", "train_count": 30000, "lr": 3e-4, "max_epochs": 10}
+  ]
+}
