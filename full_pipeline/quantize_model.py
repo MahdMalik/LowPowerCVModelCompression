@@ -158,6 +158,11 @@ class Graph:
     def __init__(self, data):
         from tensorflow.lite.python import schema_py_generated as schema
 
+        if bytes(data[:40]).startswith(b"version https://git-lfs"):
+            raise ValueError(
+                "This .tflite is a Git LFS pointer file, not the model. Run "
+                "'git lfs pull' in the repo to download the real file.")
+
         self.schema = schema
         self.model = schema.ModelT.InitFromObj(
             schema.Model.GetRootAsModel(data, 0))

@@ -119,6 +119,15 @@ def main():
     if not base.is_file():
         sys.exit(f"Base model not found: {base}")
 
+    with open(base, "rb") as f:
+        if f.read(40).startswith(b"version https://git-lfs"):
+            sys.exit(f"{rel(base)} is a Git LFS pointer file, not the model. "
+                     "Run 'git lfs pull' in the repo first (the Colab "
+                     "notebook's clone cell does this).")
+
+    if drive_out:
+        drive_out.mkdir(parents=True, exist_ok=True)
+
     stem = base.stem
     suffix = "_smoke" if args.smoke else ""
     results = {}
