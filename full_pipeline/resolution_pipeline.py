@@ -44,6 +44,7 @@ Parallel
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -69,6 +70,12 @@ def rel(path):
         return str(path)
 
 
+# Child Python processes write into a pipe, where print() output is
+# block-buffered and would only appear when the process ends. Unbuffered
+# output shows training progress live.
+CHILD_ENV = dict(os.environ, PYTHONUNBUFFERED="1")
+
+
 def run_logged(cmd, log_path, echo=True):
     """Run cmd, write its output to log_path (and the console)."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -78,7 +85,7 @@ def run_logged(cmd, log_path, echo=True):
         proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
                                 encoding="utf-8", errors="replace",
-                                cwd=REPO_ROOT)
+                                cwd=REPO_ROOT, env=CHILD_ENV)
         for line in proc.stdout:
             log.write(line)
             if echo:
@@ -259,7 +266,7 @@ def main():
             log = open(job["log"], "w", encoding="utf-8")
             procs.append((job, log, subprocess.Popen(
                 [str(c) for c in job["cmd"]], stdout=log,
-                stderr=subprocess.STDOUT, cwd=REPO_ROOT)))
+                stderr=subprocess.STDOUT, cwd=REPO_ROOT, env=CHILD_ENV)))
 
         for job, log, proc in procs:
             code = proc.wait()

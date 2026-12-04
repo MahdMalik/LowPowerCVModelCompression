@@ -46,6 +46,13 @@ Resuming
     there at every evaluation. Rerunning the same config after a Colab
     disconnect continues from the last evaluation.
 
+    Each checkpoint stores a fingerprint: a hash of the input .tflite and of
+    every setting that affects training (FINGERPRINT_KEYS). If it differs
+    on a rerun (new config or new source model), the old checkpoint is
+    renamed to last.stale-<time>.pt and training starts fresh. A finished
+    run (early stop or max_epochs) is marked as such; rerunning it skips
+    training and only rewrites the outputs from the saved best weights.
+
 Config keys (defaults in DEFAULTS below)
     resolution, input_tflite, output_tflite, output_pt   (required)
     datasets_root, zip_dir, train_count, train_subset ("random" | "first"),
@@ -94,6 +101,26 @@ DEFAULTS = {
 }
 
 SPLITS = {"train": "training_dataset", "val": "validation_dataset"}
+
+# Settings that change what training does. Paths, data locations and
+# load_workers are left out: moving files must not invalidate a checkpoint.
+FINGERPRINT_KEYS = (
+    "resolution", "train_count", "train_subset", "seed", "lr",
+    "weight_decay", "batch_size", "max_epochs", "warmup_fraction",
+    "eval_every_steps", "patience", "min_delta", "palm_floor_fraction",
+    "augment", "amp",
+)
+
+
+def run_fingerprint(cfg):
+    """Hash of the input model bytes + the training settings."""
+    import hashlib
+
+    h = hashlib.sha256()
+    h.update(Path(cfg["input_tflite"]).read_bytes())
+    settings = {k: cfg.get(k) for k in FINGERPRINT_KEYS}
+    h.update(json.dumps(settings, sort_keys=True).encode())
+    return h.hexdigest()[:16]
 
 
 # ---------------------------------------------------------------------
@@ -285,6 +312,8 @@ def main():
 
     history_path = out_pt.with_name(out_pt.stem + "_history.json")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # Fixed input size every step: let cuDNN pick the fastest kernels once.
+    torch.backends.cudnn.benchmark = True
     torch.manual_seed(cfg["seed"])
 
     print(f"=== Fine-tune {size}x{size} on {device} "
@@ -347,20 +376,49 @@ def main():
 
     # ---- resume
     state = {"step": 0, "best": None, "best_step": 0, "bad_evals": 0,
-             "evals": []}
+             "evals": [], "finished": False}
     ckpt = Path(cfg["checkpoint_dir"]) / "last.pt" \
         if cfg.get("checkpoint_dir") else None
     best_weights = None
+    fingerprint = run_fingerprint(cfg)
+    print(f"Run fingerprint {fingerprint} (input model + training settings)")
 
     if ckpt and ckpt.is_file():
         saved = torch.load(ckpt, map_location=device, weights_only=False)
-        net.load_state_dict(saved["model"])
-        opt.load_state_dict(saved["opt"])
-        sched.load_state_dict(saved["sched"])
-        best_weights = saved["best_weights"]
-        state = saved["state"]
-        print(f"Resumed from {ckpt} at step {state['step']} "
-              f"(best {state['best']:.3f}% at step {state['best_step']})")
+        old = saved.get("fingerprint")
+
+        if old is not None and old != fingerprint:
+            stale = ckpt.with_name(
+                f"last.stale-{time.strftime('%Y%m%d-%H%M%S')}.pt")
+            os.replace(ckpt, stale)
+            print(f"Checkpoint {ckpt} is from a different run (fingerprint "
+                  f"{old}): the config or the source model changed. Moved "
+                  f"it to {stale.name}; starting fresh.")
+        else:
+            if old is None:
+                print(f"[warn] {ckpt} has no fingerprint (written by an "
+                      "older fine_tune.py); assuming it belongs to this run. "
+                      "Delete it if the config or source model changed.")
+            net.load_state_dict(saved["model"])
+            opt.load_state_dict(saved["opt"])
+            sched.load_state_dict(saved["sched"])
+            best_weights = saved["best_weights"]
+            state = saved["state"]
+            state.setdefault("finished", False)
+            print(f"Resumed from {ckpt} at step {state['step']} "
+                  f"(best {state['best']:.3f}% at step {state['best_step']})")
+
+    def save_checkpoint():
+        if not ckpt:
+            return
+        ckpt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"model": net.state_dict(),
+                    "opt": opt.state_dict(),
+                    "sched": sched.state_dict(),
+                    "best_weights": best_weights,
+                    "state": state,
+                    "fingerprint": fingerprint}, str(ckpt) + ".tmp")
+        os.replace(str(ckpt) + ".tmp", ckpt)
 
     before = evaluate(net, val_x_t, val_y_t) if not state["evals"] \
         else state["evals"][0]["val"]
@@ -381,7 +439,17 @@ def main():
     net.train()
     start = time.perf_counter()
     step = state["step"]
-    stop = False
+
+    # A finished run (including older checkpoints without the flag that
+    # early-stopped or reached max_epochs) is not trained again; only its
+    # outputs are rewritten from the best weights.
+    stop = bool(state["finished"]
+                or state["bad_evals"] >= cfg["patience"]
+                or step >= total_steps)
+    if stop:
+        print(f"This run already finished at step {step}; skipping training "
+              "and writing the outputs from its best weights (step "
+              f"{state['best_step']}).")
     perm_gen = torch.Generator(device="cpu").manual_seed(cfg["seed"])
     running = []
 
@@ -438,14 +506,7 @@ def main():
                                               f"  ({state['bad_evals']}/"
                                               f"{cfg['patience']})"))
 
-                if ckpt:
-                    ckpt.parent.mkdir(parents=True, exist_ok=True)
-                    torch.save({"model": net.state_dict(),
-                                "opt": opt.state_dict(),
-                                "sched": sched.state_dict(),
-                                "best_weights": best_weights,
-                                "state": state}, str(ckpt) + ".tmp")
-                    os.replace(str(ckpt) + ".tmp", ckpt)
+                save_checkpoint()
 
                 if state["bad_evals"] >= cfg["patience"]:
                     print(f"Early stop: no improvement > {cfg['min_delta']} "
@@ -455,6 +516,10 @@ def main():
 
             if step >= total_steps:
                 break
+
+    if not state["finished"]:
+        state["finished"] = True
+        save_checkpoint()
 
     # ---- write the best model
     net.load_state_dict(best_weights)
@@ -473,6 +538,7 @@ def main():
 
     history = {
         "config": cfg,
+        "fingerprint": fingerprint,
         "train_source_indices_used": len(train_idx),
         "steps_per_epoch": steps_per_epoch,
         "best_step": state["best_step"],
