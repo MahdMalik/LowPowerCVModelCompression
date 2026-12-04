@@ -1085,7 +1085,11 @@ def compare_accuracy(a, b, report, root, tolerance, limit=None):
         median = float(np.median(per_image))
         p90 = float(np.percentile(per_image, 90))
         results[tag] = (preds, gts, mnae, median, p90)
-        print(f"  {tag} ({m.format}) on {folder.relative_to(REPO_ROOT)} "
+        try:
+            shown = folder.resolve().relative_to(REPO_ROOT)
+        except ValueError:           # dataset outside the repo (e.g. Colab)
+            shown = folder
+        print(f"  {tag} ({m.format}) on {shown} "
               f"[{len(preds)} images]: 2D MNAE mean {mnae:.4f}%, "
               f"median {median:.4f}%, p90 {p90:.4f}%, "
               f"mean landmark distance {dist:.4f} px")
