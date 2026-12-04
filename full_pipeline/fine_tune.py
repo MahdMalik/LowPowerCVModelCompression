@@ -77,7 +77,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO_ROOT / "dataset_preprocessing"))   # tflite_torch.py
 
 DEFAULTS = {
     "datasets_root": str(REPO_ROOT / "datasets"),

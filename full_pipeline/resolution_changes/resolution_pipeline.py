@@ -3,9 +3,9 @@
 Resolution stage of the compression pipeline: for each target resolution,
 change the input size, fine-tune, and check the result.
 
-    !python full_pipeline/resolution_pipeline.py --config full_pipeline/configs/resolution_pipeline.json
-    !python full_pipeline/resolution_pipeline.py --config ... --smoke
-    !python full_pipeline/resolution_pipeline.py --config ... --only 96
+    !python full_pipeline/resolution_changes/resolution_pipeline.py --config full_pipeline/configs/resolution_pipeline.json
+    !python full_pipeline/resolution_changes/resolution_pipeline.py --config ... --smoke
+    !python full_pipeline/resolution_changes/resolution_pipeline.py --config ... --only 96
 
 Run it where the GPU is (a Colab notebook cell; see colab_resolution.ipynb).
 Everything, including fine_tune.py, runs on that same machine as plain
@@ -52,9 +52,10 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO_ROOT = HERE.parent
+FULL_PIPELINE = HERE.parent                 # fine_tune.py lives here
+REPO_ROOT = FULL_PIPELINE.parent
 sys.path.insert(0, str(REPO_ROOT / "conversion_pipeline"))
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(FULL_PIPELINE))
 
 import check_equivalence as ce  # noqa: E402
 from fine_tune import SPLITS, ensure_dataset  # noqa: E402
@@ -196,7 +197,7 @@ def main():
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(ft_cfg, f, indent=2)
 
-        cmd = [sys.executable, HERE / "fine_tune.py", "--config", cfg_path]
+        cmd = [sys.executable, FULL_PIPELINE / "fine_tune.py", "--config", cfg_path]
         if args.smoke:
             cmd.append("--smoke")
 

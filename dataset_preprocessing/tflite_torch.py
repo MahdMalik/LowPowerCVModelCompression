@@ -32,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "full_pipeline" / "quantization"))
 from quantize_model import Graph, fold_weight_dequantize  # noqa: E402
 
 ACT_NONE, ACT_RELU, ACT_RELU6 = 0, 1, 3

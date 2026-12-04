@@ -35,9 +35,9 @@ Output: models/tflite/<input name>_int8.tflite (change with --output).
 Exit code 0 if every check passed, 1 on any alarm (the file is kept).
 
 Usage
-    python quantize_model.py ../models/tflite/benchmark_model.tflite
+    python quantize_model.py ../../models/tflite/benchmark_model.tflite
     python quantize_model.py model.tflite --fc-quant per-tensor
-    python quantize_model.py ../models/pytorch/finetuned.pt
+    python quantize_model.py ../../models/pytorch/finetuned.pt
 """
 
 import argparse
@@ -50,7 +50,7 @@ from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]   # full_pipeline/quantization/ -> repo
 MODELS = REPO_ROOT / "models"
 
 # check_equivalence.py and convert_model.py live in conversion_pipeline/ and

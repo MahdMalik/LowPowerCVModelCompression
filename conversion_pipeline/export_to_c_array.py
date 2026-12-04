@@ -251,7 +251,7 @@ def report(model, data, tflm_ops):
 
 def write_c_file(data, out_path, name):
     if os.path.isdir(out_path) or out_path.endswith(("/", "\\")):
-        out_path = os.path.join(out_path, "model_data.cc")
+        out_path = os.path.join(out_path, "model_data.cpp")
 
     parent = os.path.dirname(out_path)
 

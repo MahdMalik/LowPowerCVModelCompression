@@ -2,7 +2,7 @@
 """
 Change the input resolution of a float hand-landmark model.
 
-    python full_pipeline/change_resolution.py models/tflite/benchmark_model.tflite 96
+    python full_pipeline/resolution_changes/change_resolution.py models/tflite/benchmark_model.tflite 96
 
 What changes
     - The input becomes [1, S, S, 3]. Every activation tensor downstream gets
@@ -48,11 +48,11 @@ from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]   # full_pipeline/resolution_changes/ -> repo
 MODELS = REPO_ROOT / "models"
 
 sys.path.insert(0, str(REPO_ROOT / "conversion_pipeline"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(REPO_ROOT / "full_pipeline" / "quantization"))
 
 import check_equivalence as ce  # noqa: E402
 from quantize_model import Graph, fold_weight_dequantize  # noqa: E402
