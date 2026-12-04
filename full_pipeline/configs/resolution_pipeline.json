@@ -1,0 +1,30 @@
+{
+  "base_model": "models/tflite/benchmark_model.tflite",
+  "datasets_root": "/content/datasets",
+  "zip_dir": "/content/drive/MyDrive/low_power_cv_datasets",
+  "output_drive_dir": "/content/drive/MyDrive/low_power_cv_runs/resolution",
+  "run_dir": "runs/resolution",
+  "start_from": "previous",
+  "parallel": false,
+
+  "fine_tune": {
+    "train_subset": "random",
+    "seed": 0,
+    "weight_decay": 1e-4,
+    "batch_size": 64,
+    "warmup_fraction": 0.05,
+    "eval_every_steps": null,
+    "patience": 8,
+    "min_delta": 0.05,
+    "palm_floor_fraction": 0.1,
+    "augment": {"brightness": 0.15, "contrast": 0.15, "hflip": false},
+    "amp": false,
+    "load_workers": 8
+  },
+
+  "resolutions": [
+    {"size": 160, "train_count": 10000, "lr": 1e-4, "max_epochs": 15},
+    {"size": 128, "train_count": 20000, "lr": 2e-4, "max_epochs": 12},
+    {"size": 96,  "train_count": 30000, "lr": 3e-4, "max_epochs": 10}
+  ]
+}

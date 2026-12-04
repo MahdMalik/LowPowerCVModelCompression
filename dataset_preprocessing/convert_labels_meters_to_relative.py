@@ -2,9 +2,9 @@
 import json
 import numpy as np
 
-XYZ_FILE = "../training_dataset/training_xyz.json"
+XYZ_FILE = "../FreiHAND_pub_v2/training_xyz.json"
 K_FILE = "../training_dataset/training_K.json"
-OUTPUT_FILE = "training_mediapipe_relative.json"
+OUTPUT_FILE = "all_mediapipe_relative.json"
 
 IMAGE_WIDTH = 224
 IMAGE_HEIGHT = 224

@@ -515,7 +515,7 @@ class Report:
         print(f"  [ok]    {msg}")
 
 
-def compare_structure(a, b, report, allowed_extra=()):
+def compare_structure(a, b, report, allowed_extra=(), allow_resize=False):
     print("\n========== Structure ==========")
 
     for m in (a, b):
@@ -526,6 +526,10 @@ def compare_structure(a, b, report, allowed_extra=()):
 
     if a.input_hw == b.input_hw:
         report.ok(f"input size {a.input_hw[0]}x{a.input_hw[1]}")
+    elif allow_resize:
+        report.ok(f"input size {a.input_hw[0]}x{a.input_hw[1]} -> "
+                  f"{b.input_hw[0]}x{b.input_hw[1]} (resolution change, "
+                  "allowed)")
     else:
         report.alarm(f"input size differs: {a.input_hw} vs {b.input_hw}")
 
@@ -838,7 +842,13 @@ def describe_node(i, node):
     return f"op{i} {node['type']}({ins}) -> {outs}"
 
 
-def node_differences(na, nb):
+def _without_spatial(shapes):
+    """Mask H and W of every 4-D (NHWC) shape."""
+    return tuple(tuple(-1 if len(s) == 4 and k in (1, 2) else d
+                       for k, d in enumerate(s)) for s in shapes)
+
+
+def node_differences(na, nb, allow_resize=False):
     if na is None or nb is None:
         return ["missing in " + ("A" if na is None else "B")]
 
@@ -858,7 +868,12 @@ def node_differences(na, nb):
     if na["inputs"] != nb["inputs"]:
         diffs.append("inputs / connections")
 
-    if na["outputs"] != nb["outputs"]:
+    out_a, out_b = na["outputs"], nb["outputs"]
+
+    if allow_resize:
+        out_a, out_b = _without_spatial(out_a), _without_spatial(out_b)
+
+    if out_a != out_b:
         diffs.append("output shape")
 
     return diffs
@@ -881,8 +896,12 @@ def summarize_graph(label, g):
 
 
 def compare_tflite_graphs(path_a, path_b, report, max_shown=8,
-                          fc_granularity=None):
-    """Op-by-op match of two .tflite graphs (weights values ignored)."""
+                          fc_granularity=None, allow_resize=False):
+    """Op-by-op match of two .tflite graphs (weights values ignored).
+
+    allow_resize: the input resolution may differ, so the H and W of 4-D
+    tensors are not compared (channels, types and wiring still are).
+    """
     print("\n========== Strict TFLite graph match ==========")
 
     ga = load_tflite_graph(path_a)
@@ -897,7 +916,7 @@ def compare_tflite_graphs(path_a, path_b, report, max_shown=8,
     for i in range(max(len(ga["nodes"]), len(gb["nodes"]))):
         na = ga["nodes"][i] if i < len(ga["nodes"]) else None
         nb = gb["nodes"][i] if i < len(gb["nodes"]) else None
-        diffs = node_differences(na, nb)
+        diffs = node_differences(na, nb, allow_resize)
 
         if diffs:
             mismatches.append((i, na, nb, diffs))
@@ -918,7 +937,8 @@ def compare_tflite_graphs(path_a, path_b, report, max_shown=8,
     else:
         report.ok(f"all {len(ga['nodes'])} ops identical: type, options "
                   "(padding/stride/dilation/activation), connections, "
-                  "tensor shapes")
+                  + ("tensor shapes except H/W" if allow_resize
+                     else "tensor shapes"))
 
     if ga["outputs"] == gb["outputs"]:
         report.ok("model outputs come from the same ops")
@@ -1083,6 +1103,12 @@ def compare_accuracy(a, b, report, root, tolerance, limit=None):
         print(f"  A vs B outputs: max |diff| {out_diff.max():.6f} px, "
               f"mean |diff| {out_diff.mean():.6f} px")
 
+    if tolerance is None:
+        print(f"  2D MNAE difference (mean): {mnae_diff:.4f} percentage "
+              "points (reported only, no tolerance)")
+        print(f"  Accuracy check took {elapsed:.1f} s")
+        return
+
     msg = f"2D MNAE difference {mnae_diff:.4f} percentage points " \
           f"(tolerance {tolerance})"
 
@@ -1100,12 +1126,15 @@ def compare_accuracy(a, b, report, root, tolerance, limit=None):
 
 def check(model_a, model_b, accuracy=False, tolerance=0.1,
           validation_root=VALIDATION_ROOT, allowed_extra=(), limit=None,
-          strict=True, fc_granularity=None):
+          strict=True, fc_granularity=None, allow_resize=False):
     """Run the checks; returns a Report. Used by convert_model.py.
 
     strict: when both models are .tflite, also match the graphs op by op.
     fc_granularity: required FC weight quantization ("per-tensor" /
     "per-channel"), or None to accept either.
+    allow_resize: B may have a different input resolution (input size and
+    tensor H/W are not alarms; accuracy is then measured on each model's
+    own resolution of the validation set).
     """
     a = load_model(model_a)
     b = load_model(model_b)
@@ -1113,11 +1142,12 @@ def check(model_a, model_b, accuracy=False, tolerance=0.1,
     print(f"A: {a.path}\nB: {b.path}")
 
     report = Report()
-    compare_structure(a, b, report, allowed_extra)
+    compare_structure(a, b, report, allowed_extra, allow_resize)
 
     if strict and a.format == b.format == "tflite":
         compare_tflite_graphs(a.path, b.path, report,
-                              fc_granularity=fc_granularity)
+                              fc_granularity=fc_granularity,
+                              allow_resize=allow_resize)
 
     if accuracy:
         compare_accuracy(a, b, report, validation_root, tolerance, limit)
@@ -1160,6 +1190,9 @@ def main():
     parser.add_argument("--no-strict", action="store_true",
                         help="Skip the op-by-op graph match that runs when "
                              "both models are .tflite.")
+    parser.add_argument("--allow-resize", action="store_true",
+                        help="B may have a different input resolution "
+                             "(e.g. after change_resolution.py).")
     parser.add_argument("--fc-quant", choices=["any", "per-tensor",
                                                "per-channel"],
                         default="any",
@@ -1173,7 +1206,8 @@ def main():
                    set(args.allow_extra), args.limit,
                    strict=not args.no_strict,
                    fc_granularity=None if args.fc_quant == "any"
-                   else args.fc_quant)
+                   else args.fc_quant,
+                   allow_resize=args.allow_resize)
 
     if args.list_ops:
         for path in (args.model_a, args.model_b):

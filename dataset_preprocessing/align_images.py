@@ -39,12 +39,28 @@ Usage
     python align_hand_images.py
     python align_hand_images.py --fit --overlay
     python align_hand_images.py --scale 0.7 --out-dir dataset/images_aligned
+    python align_images.py --parallel                 # all CPU cores
+    python align_images.py --parallel --workers 6
+
+Parallel mode (--parallel)
+    The transforms are still computed in order in the main process (they
+    are cheap); only reading, rotating and saving the images is spread
+    over worker processes. Every image is processed exactly as in the
+    default serial mode, so the output files are identical.
 """
 
 import argparse
 import json
 import math
+import os
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+
+# Each worker process imports numpy. With OpenBLAS's default of one thread
+# per core, many workers can exhaust memory, so limit it before numpy loads
+# (workers inherit this environment).
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -279,6 +295,43 @@ def draw_skeleton(image, points):
 
 
 # ---------------------------------------------------------------------
+# Per-image work (runs in a worker process with --parallel)
+# ---------------------------------------------------------------------
+
+def align_one(task):
+    """
+    Rotate and save one image. task is
+    (idx, path, coeffs, points, size, fill, out_dir, overlay_dir), where
+    points are the aligned landmarks (only used for the overlay) and
+    overlay_dir is None without --overlay.
+    Returns (idx, "saved" | "wrong_size").
+    """
+    idx, path, coeffs, points, size, fill, out_dir, overlay_dir = task
+
+    image = Image.open(path).convert("RGB")
+
+    if image.size != (size, size):
+        return idx, "wrong_size"
+
+    aligned = image.transform(
+        (size, size),
+        Image.AFFINE,
+        coeffs,
+        resample=Image.BILINEAR,
+        fillcolor=fill
+    )
+
+    aligned.save(Path(out_dir) / f"{idx:08d}.png")
+
+    if overlay_dir is not None:
+        draw_skeleton(aligned, points).save(
+            Path(overlay_dir) / f"{idx:08d}.png"
+        )
+
+    return idx, "saved"
+
+
+# ---------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------
 
@@ -344,11 +397,30 @@ def main():
         default=0,
         help="Offset added to each JSON index to find its corresponding image."
     )
+    parser.add_argument(
+        "--parallel",
+        action="store_true",
+        help="Process the images in several worker processes (same output, "
+             "much faster on large datasets)."
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="With --parallel, number of worker processes (default: all "
+             "CPU cores)."
+    )
 
     args = parser.parse_args()
 
     if not 0.0 <= args.margin < 0.5:
         raise ValueError("--margin must be in [0, 0.5).")
+
+    if args.workers is not None and not args.parallel:
+        raise ValueError("--workers only applies with --parallel.")
+
+    if args.workers is not None and args.workers < 1:
+        raise ValueError("--workers must be at least 1.")
 
     labels = load_labels(args.labels)
     n = len(labels)
@@ -378,6 +450,7 @@ def main():
     transforms = np.zeros((n, 2, 3))
 
     fill = (args.fill, args.fill, args.fill)
+    tasks = []
 
     saved = 0
     missing = []
@@ -419,30 +492,39 @@ def main():
             missing.append(idx)
             continue
 
-        image = Image.open(path).convert("RGB")
+        tasks.append((
+            idx, str(path), pillow_inverse_coeffs(transform), new_points,
+            args.size, fill, str(out_dir),
+            str(overlay_dir) if args.overlay else None
+        ))
 
-        if image.size != (args.size, args.size):
-            wrong_size.append(idx)
-            continue
+    def record(results):
+        count = 0
 
-        aligned = image.transform(
-            (args.size, args.size),
-            Image.AFFINE,
-            pillow_inverse_coeffs(transform),
-            resample=Image.BILINEAR,
-            fillcolor=fill
-        )
+        for idx, status in results:
+            if status == "wrong_size":
+                wrong_size.append(idx)
+                continue
 
-        aligned.save(out_dir / f"{idx:08d}.png")
-        saved += 1
+            count += 1
 
-        if args.overlay:
-            draw_skeleton(aligned, new_points).save(
-                overlay_dir / f"{idx:08d}.png"
-            )
+            if count % 500 == 0:
+                print(f"  ... {count} images written")
 
-        if saved % 500 == 0:
-            print(f"  ... {saved} images written")
+        return count
+
+    if args.parallel:
+        workers = args.workers or os.cpu_count() or 1
+        print(f"Processing {len(tasks)} images with {workers} worker "
+              "processes...")
+
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            chunk = max(1, min(64, len(tasks) // (workers * 4) or 1))
+            saved = record(pool.map(align_one, tasks, chunksize=chunk))
+    else:
+        saved = record(align_one(t) for t in tasks)
+
+    wrong_size.sort()
 
     with open(out_dir / "labels_aligned.json", "w") as f:
         json.dump(np.round(aligned_labels, 4).tolist(), f)
